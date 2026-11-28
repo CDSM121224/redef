@@ -1,0 +1,43 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function adminProfile() {
+      let path = /databases/(default)/documents/admins/$(request.auth.uid);
+      return firestore.exists(path) ? firestore.get(path).data : {};
+    }
+
+    function active(profile, barangayAdmin) {
+      let status = profile.get('status', null);
+      return 'status' in profile
+        ? status is string && (barangayAdmin ? status.trim().lower() : status) in ['active', 'enabled', 'approved']
+        : profile.get('isActive', true) != false;
+    }
+
+    function canAccessAttachment(incidentId, writing) {
+      let profile = adminProfile();
+      let role = profile.get('role', '');
+      let barangayAdmin = role is string && role.trim().lower() in ['brgy', 'brgy_admin', 'barangay_admin', 'admin_brgy'];
+      let psgc = profile.get('assignedBarangayPsgc', null);
+      let incidentPath = /databases/(default)/documents/incidents/$(incidentId);
+      let incident = firestore.exists(incidentPath) ? firestore.get(incidentPath).data : {};
+
+      return active(profile, barangayAdmin) && (
+        role == 'super_admin'
+        || (profile.size() == 0 && incident.get('reportedBy', '') == request.auth.uid)
+        || (!writing && (barangayAdmin || role == 'tanod') && psgc is string && psgc.matches('^0645010(0[1-9]|[1-5][0-9]|6[01])$')
+          && incident.get('boundaryStatus', '') == 'verified'
+          && incident.get('barangayPsgc', '') == psgc)
+      );
+    }
+
+    match /incidents/{incidentId}/{object=**} {
+      allow get: if request.auth != null && canAccessAttachment(incidentId, false);
+      allow write: if request.auth != null && canAccessAttachment(incidentId, true);
+    }
+
+    match /{directory}/{object=**} {
+      allow read, write: if directory != 'incidents' && request.auth != null;
+    }
+  }
+}

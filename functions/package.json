@@ -1,0 +1,32 @@
+{
+  "name": "safewalk-functions",
+  "description": "Firebase Cloud Functions for ISROUTE SafeWalk",
+  "scripts": {
+    "serve": "firebase emulators:start --only functions",
+    "shell": "firebase functions:shell",
+    "start": "npm run shell",
+    "deploy": "firebase deploy --only functions",
+    "logs": "firebase functions:log",
+    "worker:boundaries": "node incident-boundary-worker.js",
+    "worker:push": "node mobile-push-worker.js",
+    "worker:fabrication": "node incident-fabrication-worker.js",
+    "test:boundaries": "node --test --test-concurrency=1 test/barangay-geography.test.js test/barangay-access.rules.test.js test/activity-log-fallback.rules.test.js",
+    "test:boundary-flow": "node --test test/barangay-flow.test.js",
+    "test:account-auth": "node --test test/barangay-account-auth.test.js",
+    "test:report-control": "node --test test/incident-fabrication.test.js"
+  },
+  "engines": {
+    "node": "22"
+  },
+  "main": "index.js",
+  "dependencies": {
+    "@turf/boolean-point-in-polygon": "^7.2.0",
+    "firebase-admin": "^12.0.0",
+    "firebase-functions": "^6.0.0",
+    "node-fetch": "^2.7.0"
+  },
+  "private": true,
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.0"
+  }
+}

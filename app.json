@@ -1,0 +1,26 @@
+{
+  "expo": {
+    "name": "SAFEWALK",
+    "slug": "isroute",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "safewalk",
+    "userInterfaceStyle": "automatic",
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "plugins": [
+      "expo-asset",
+      "expo-font"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "e9910058-b7e7-4b11-b762-b9fbce731bdd"
+      }
+    },
+    "owner": "cdsm28",
+    "android": {
+      "package": "com.safewalk.isroute"
+    }
+  }
+}

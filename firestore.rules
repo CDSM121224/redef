@@ -1,0 +1,760 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function adminPath() {
+      return /databases/$(database)/documents/admins/$(request.auth.uid);
+    }
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isBarangayRole(role) {
+      return role is string && role.trim().lower() in ['brgy', 'brgy_admin', 'barangay_admin', 'admin_brgy'];
+    }
+
+    function accessLevel() {
+      let hasProfile = signedIn() && exists(adminPath());
+      let profile = hasProfile ? get(adminPath()).data : {};
+      let role = profile.get('role', '');
+      let barangayAdmin = isBarangayRole(role);
+      let status = profile.get('status', null);
+      let active = !('status' in profile)
+        ? profile.get('isActive', true) != false
+        : status is string && (barangayAdmin ? status.trim().lower() : status) in ['active', 'enabled', 'approved'];
+
+      return !signedIn() || !active ? 0
+        : !hasProfile ? 1
+        : role == 'tanod' ? 4
+        : role == 'super_admin' ? 3
+        : barangayAdmin ? 2
+        : 0;
+    }
+
+    function isSuperAdmin() {
+      return accessLevel() == 3;
+    }
+
+    function isBarangayAdmin() {
+      return accessLevel() == 2;
+    }
+
+    function assignedPsgc() {
+      return get(adminPath()).data.get('assignedBarangayPsgc', '');
+    }
+
+    function hasBarangayAssignment() {
+      return validBarangayCode(assignedPsgc());
+    }
+
+    function matchesAssignedBoundary(data) {
+      return hasBarangayAssignment()
+        && data.boundaryStatus == 'verified'
+        && data.barangayPsgc == assignedPsgc();
+    }
+
+    function canReadIncident(data) {
+      let level = accessLevel();
+      return level in [1, 3] || (level in [2, 4] && matchesAssignedBoundary(data));
+    }
+
+    function isRelatedIncidentVisible(id) {
+      let path = /databases/$(database)/documents/incidents/$(id);
+      return id is string && id.size() > 0 && exists(path) && canReadIncident(get(path).data);
+    }
+
+    function isRelatedCrimeVisible(id) {
+      let path = /databases/$(database)/documents/crimes/$(id);
+      return id is string && id.size() > 0 && exists(path) && canReadIncident(get(path).data);
+    }
+
+    function verifiedFields() {
+      return ['barangayPsgc', 'barangayName', 'boundaryStatus'];
+    }
+
+    function recordScopeFields() {
+      return [
+        'barangayPsgc', 'barangayName', 'boundaryStatus', 'lat', 'lng', 'latitude',
+        'longitude', 'coordinates', 'locationCoordinates', 'coords', 'geometry',
+        'brgy', 'barangay', 'barangayId', 'reportedBy', 'source',
+        'reporterUid', 'userId', 'reportedByRole', 'photoCount'
+      ];
+    }
+
+    function canUpdateRecord() {
+      return canReadIncident(resource.data)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(recordScopeFields());
+    }
+
+    function incidentAssignment(data) {
+      let assignment = data.get('tanodAssignment', null);
+      return assignment is map && assignment.get('barangayPsgc', null) == data.get('barangayPsgc', '')
+        ? assignment : {};
+    }
+
+    function pendingIncident(data) {
+      let status = data.get('status', data.get('Status', data.get('currentStatus', data.get('incidentStatus', 'pending'))));
+      return status is string && status.lower() == 'pending';
+    }
+
+    function tanodDecision(status) {
+      return status is string && status.trim().lower() in ['verify', 'verified', 'fabricated', 'duplicated'];
+    }
+
+    function tanodAssignmentName(profile) {
+      let name = profile.get('name', '');
+      let fullName = profile.get('fullName', '');
+      return name is string && name.trim().size() > 0 ? name.trim()
+        : fullName is string && fullName.trim().size() > 0 ? fullName.trim() : 'Officer';
+    }
+
+    function activeTanodInBarangay(uid, psgc) {
+      let profile = get(/databases/$(database)/documents/admins/$(uid)).data;
+      return profile.role == 'tanod' && profile.get('assignedBarangayPsgc', '') == psgc
+        && ('status' in profile
+          ? profile.status in ['active', 'enabled', 'approved']
+          : profile.get('isActive', true) != false);
+    }
+
+    function validBackup(backupUid, ownerUid, psgc) {
+      return backupUid == null
+        || (backupUid is string && backupUid.size() <= 128 && backupUid.matches('^[^/]+$')
+          && backupUid != ownerUid && activeTanodInBarangay(backupUid, psgc));
+    }
+
+    function newIncidentClaim(next, uid, psgc) {
+      return next.uid == uid && next.barangayPsgc == psgc && next.claimedAt == request.time && next.backupUid == null
+        && next.name == tanodAssignmentName(get(/databases/$(database)/documents/admins/$(uid)).data)
+        && activeTanodInBarangay(uid, psgc);
+    }
+
+    function scheduleCoversTime(schedule, utcTime) {
+      let pht = utcTime + duration.value(8, 'h');
+      let weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+      let day = pht.dayOfWeek() - 1;
+      let hour = (pht.hours() < 10 ? '0' : '') + string(pht.hours()) + ':00';
+      return schedule.allDay ? weekdays[day] in schedule.dutyDays
+        : schedule.startTime < schedule.endTime
+          ? weekdays[day] in schedule.dutyDays && hour >= schedule.startTime && hour < schedule.endTime
+          : (weekdays[day] in schedule.dutyDays && hour >= schedule.startTime)
+            || (weekdays[(day + 6) % 7] in schedule.dutyDays && hour < schedule.endTime);
+    }
+
+    function onTanodDuty() {
+      let schedule = get(adminPath()).data.get('schedule', null);
+      return schedule is map && validTanodSchedule(schedule) && scheduleCoversTime(schedule, request.time);
+    }
+
+    function canChangeIncidentAssignment(level) {
+      let before = incidentAssignment(resource.data);
+      let after = request.resource.data.get('tanodAssignment', null);
+      let owner = before.get('uid', null);
+      let psgc = resource.data.get('barangayPsgc', '');
+      return pendingIncident(resource.data)
+        && (level == 3 ? resource.data.boundaryStatus == 'verified' && validBarangayCode(psgc)
+          : level in [2, 4] && matchesAssignedBoundary(resource.data))
+        && request.resource.data.updatedAt == request.time
+        && (after == null
+          ? owner != null && (level in [2, 3] || owner == request.auth.uid)
+          : level == 4 && after is map && after.keys().hasOnly(['uid', 'name', 'claimedAt', 'backupUid', 'barangayPsgc'])
+            && ((owner == request.auth.uid
+                 && after.diff(before).affectedKeys().hasOnly(['backupUid'])
+                 && validBackup(after.backupUid, owner, psgc))
+              || ((owner == null || before.get('backupUid', null) == request.auth.uid)
+                 && newIncidentClaim(after, request.auth.uid, psgc))))
+        && (level != 4 || onTanodDuty());
+    }
+
+    function canReviewAsTanod(changed) {
+      let data = request.resource.data;
+      let assignment = incidentAssignment(resource.data);
+      let reason = data.get('statusReason', '');
+      return pendingIncident(resource.data) && assignment.get('uid', null) == request.auth.uid
+        && data.status in ['verify', 'duplicated']
+        && data.statusChangedByUid == request.auth.uid
+        && data.statusChangedBy == assignment.name
+        && data.statusChangedAt == request.time && data.updatedAt == request.time
+        && (data.status == 'verify' || (reason is string && reason.trim().size() > 0 && reason.size() <= 500))
+        && changed.hasOnly([
+          'status', 'statusReason', 'statusChangedBy', 'statusChangedByUid', 'statusChangedAt', 'updatedAt'
+        ]) && matchesAssignedBoundary(resource.data) && onTanodDuty();
+    }
+
+    function validFabricationRequest(incidentId) {
+      let data = request.resource.data;
+      let incident = get(/databases/$(database)/documents/incidents/$(incidentId)).data;
+      let assignment = incidentAssignment(incident);
+      return accessLevel() == 4 && matchesAssignedBoundary(incident) && pendingIncident(incident)
+        && assignment.get('uid', '') == request.auth.uid && onTanodDuty()
+        && data.keys().hasOnly(['requestedBy', 'claimedAt', 'reason', 'latitude', 'longitude', 'state', 'submittedAt'])
+        && data.requestedBy == request.auth.uid && data.claimedAt is timestamp && data.claimedAt == assignment.claimedAt
+        && data.state == 'pending' && data.submittedAt == request.time
+        && data.reason is string && data.reason.trim().size() > 0 && data.reason.size() <= 500
+        && data.latitude is number && data.latitude >= -90 && data.latitude <= 90
+        && data.longitude is number && data.longitude >= -180 && data.longitude <= 180;
+    }
+
+    function canRequestAdminFabricationAction(reportCase, data) {
+      return isBarangayAdmin() && matchesAssignedBoundary(reportCase) && reportCase.residentUid != request.auth.uid
+        && ((data.action == 'decide' && reportCase.state == 'pending_confirmation' && data.decision in ['confirm', 'dismiss'])
+          || (reportCase.state == 'confirmed' && (
+            (data.action == 'review' && reportCase.get('reviewStatus', null) == 'pending'
+              && reportCase.get('appealStatus', null) != 'open' && data.decision == null)
+            || (data.action == 'resolve_appeal' && reportCase.get('appealStatus', null) == 'open'
+              && data.decision in ['uphold', 'overturn'])
+          )));
+    }
+
+    function validFabricationAction(requestId) {
+      let data = request.resource.data;
+      let reportId = data.reportId;
+      let reportCase = get(/databases/$(database)/documents/incident_fabrication_cases/$(reportId)).data;
+      return signedIn()
+        && data.keys().hasOnly(['reportId', 'action', 'decision', 'reason', 'requestedBy', 'state', 'submittedAt'])
+        && data.requestedBy == request.auth.uid && data.state == 'pending' && data.submittedAt == request.time
+        && data.reason is string && data.reason.trim().size() > 0 && data.reason.size() <= 1000
+        && data.action is string && requestId == reportId + ':' + data.action
+        && (data.action == 'submit_appeal'
+          ? reportCase.residentUid == request.auth.uid && reportCase.state == 'confirmed'
+            && reportCase.get('appealStatus', null) == null && data.decision == null
+            && exists(/databases/$(database)/documents/incident_reporting_restrictions/$(request.auth.uid)/violations/$(reportId))
+          : canRequestAdminFabricationAction(reportCase, data));
+    }
+
+    function incidentHasConfirmedFabrication(incidentId) {
+      let path = /databases/$(database)/documents/incident_fabrication_cases/$(incidentId);
+      return exists(path) && get(path).data.state == 'confirmed';
+    }
+
+    function canAdminUpdateIncident(incidentId, level, changed) {
+      let status = request.resource.data.get('status', '');
+      let previousStatus = resource.data.get('status', '');
+      return level in [2, 3]
+        && !changed.hasAny(['tanodAssignment', 'statusReason', 'statusChangedBy', 'statusChangedByUid', 'statusChangedAt', 'fabricationTransitionAt'])
+        && (!changed.hasAny(['status']) || (!tanodDecision(status) && (status == 'archived' || (
+          (previousStatus != 'fabricated' || resource.data.get('fabricationTransitionAt', null) == null)
+          && (previousStatus != 'archived' || !incidentHasConfirmedFabrication(incidentId))
+        ))));
+    }
+
+    function canUpdateIncident(incidentId) {
+      let level = accessLevel();
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let assignmentOnly = changed.hasOnly(['tanodAssignment', 'updatedAt']);
+      return (assignmentOnly && canChangeIncidentAssignment(level))
+        || (level == 4 ? !assignmentOnly && canReviewAsTanod(changed)
+          : canAdminUpdateIncident(incidentId, level, changed) && canUpdateRecord());
+    }
+
+    function incidentOwnerAfter(id) {
+      let path = /databases/$(database)/documents/incidents/$(id);
+      return getAfter(path).data.get('reportedBy', '') == request.auth.uid;
+    }
+
+    function reportCooldownPath(uid) {
+      return /databases/$(database)/documents/incident_report_cooldowns/$(uid);
+    }
+
+    function canSubmitWithReportingRestriction(uid) {
+      let path = /databases/$(database)/documents/incident_reporting_restrictions/$(uid);
+      let expiry = exists(path) ? get(path).data.get('restrictedUntil', null) : null;
+      return expiry == null || (expiry is timestamp && request.time >= expiry);
+    }
+
+    function hasReportPhoto(id) {
+      let photoId = id + '_0_0';
+      let photo = getAfter(/databases/$(database)/documents/incident_photos/$(photoId)).data;
+      return photo.incidentId == id && photo.photoIndex == 0 && photo.chunkIndex == 0
+        && photo.totalChunks is int && photo.totalChunks >= 1
+        && photo.chunk is string && photo.chunk.matches('data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/].*');
+    }
+
+    function canSubmitCitizenReport(id) {
+      let cooldown = getAfter(reportCooldownPath(request.auth.uid)).data;
+      let data = request.resource.data;
+      return data.reportedBy == request.auth.uid && data.createdAt == request.time
+        && canSubmitWithReportingRestriction(request.auth.uid)
+        && cooldown.incidentId == id && cooldown.lastSubmittedAt == request.time
+        && data.photoCount is int && data.photoCount >= 1 && data.photoCount <= 4
+        && hasReportPhoto(id);
+    }
+
+    function validReportCooldown(uid) {
+      let data = request.resource.data;
+      let incidentId = data.incidentId;
+      let incident = /databases/$(database)/documents/incidents/$(incidentId);
+      return signedIn() && request.auth.uid == uid && !exists(adminPath())
+        && data.keys().hasOnly(['incidentId', 'lastSubmittedAt'])
+        && data.lastSubmittedAt == request.time
+        && !exists(incident) && getAfter(incident).data.reportedBy == uid;
+    }
+
+
+    function assignmentFields() {
+      return ['assignedBarangayPsgc', 'assignedBarangayName', 'barangay', 'barangayId', 'assignmentChangeId'];
+    }
+
+    function validBarangayCode(code) {
+      return code is string && code.matches('^0645010(0[1-9]|[1-5][0-9]|6[01])$');
+    }
+
+    function officialBarangayName(code) {
+      return {
+        '064501001': 'Alangilan', '064501002': 'Alijis', '064501003': 'Banago',
+        '064501004': 'Barangay 1', '064501015': 'Barangay 2', '064501026': 'Barangay 3',
+        '064501037': 'Barangay 4', '064501040': 'Barangay 5', '064501041': 'Barangay 6',
+        '064501042': 'Barangay 7', '064501043': 'Barangay 8', '064501044': 'Barangay 9',
+        '064501005': 'Barangay 10', '064501006': 'Barangay 11', '064501007': 'Barangay 12',
+        '064501008': 'Barangay 13', '064501009': 'Barangay 14', '064501010': 'Barangay 15',
+        '064501011': 'Barangay 16', '064501012': 'Barangay 17', '064501013': 'Barangay 18',
+        '064501014': 'Barangay 19', '064501016': 'Barangay 20', '064501017': 'Barangay 21',
+        '064501018': 'Barangay 22', '064501019': 'Barangay 23', '064501020': 'Barangay 24',
+        '064501021': 'Barangay 25', '064501022': 'Barangay 26', '064501023': 'Barangay 27',
+        '064501024': 'Barangay 28', '064501025': 'Barangay 29', '064501027': 'Barangay 30',
+        '064501028': 'Barangay 31', '064501029': 'Barangay 32', '064501030': 'Barangay 33',
+        '064501031': 'Barangay 34', '064501032': 'Barangay 35', '064501033': 'Barangay 36',
+        '064501034': 'Barangay 37', '064501035': 'Barangay 38', '064501036': 'Barangay 39',
+        '064501038': 'Barangay 40', '064501039': 'Barangay 41', '064501045': 'Bata',
+        '064501046': 'Cabug', '064501047': 'Estefania', '064501048': 'Felisa',
+        '064501049': 'Granada', '064501061': 'Handumanan', '064501050': 'Mandalagan',
+        '064501051': 'Mansilingan', '064501052': 'Montevista', '064501053': 'Pahanocoy',
+        '064501054': 'Punta Taytay', '064501055': 'Singcang-Airport', '064501056': 'Sum-ag',
+        '064501057': 'Taculing', '064501058': 'Tangub', '064501059': 'Villamonte',
+        '064501060': 'Vista Alegre'
+      }.get(code, '');
+    }
+
+    function assignmentPath(code) {
+      return /databases/$(database)/documents/barangay_assignments/$(code);
+    }
+
+    function adminProfilePath(uid) {
+      return /databases/$(database)/documents/admins/$(uid);
+    }
+
+    function assignmentAudit(id) {
+      return getAfter(/databases/$(database)/documents/activity_logs/$(id)).data;
+    }
+
+    function lockMatches(code, uid, auditId) {
+      let lock = getAfter(assignmentPath(code)).data;
+      return lock.uid == uid && lock.auditId == auditId;
+    }
+
+    function newAssignmentAudit(log) {
+      return log.action == 'ASSIGN_BARANGAY_BOUNDARY'
+        && log.userId == request.auth.uid && log.timestamp == request.time;
+    }
+
+    function profileAssignmentIsValid(uid, previousCode) {
+      let data = request.resource.data;
+      let code = data.assignedBarangayPsgc;
+      let auditId = data.assignmentChangeId;
+      let log = assignmentAudit(auditId);
+      return isBarangayRole(data.role) && newAssignmentAudit(log) && (
+        (validBarangayCode(code)
+          && data.barangayId == code
+          && data.barangay == officialBarangayName(code)
+          && data.assignedBarangayName == data.barangay
+          && log.newValue.assignedAdminUid == uid
+          && log.newValue.assignedBarangayPsgc == code
+          && lockMatches(code, uid, auditId)
+          && (previousCode == '' || previousCode == null || previousCode == code
+            || !existsAfter(assignmentPath(previousCode))))
+        || (code == null
+          && validBarangayCode(previousCode)
+          && data.assignedBarangayName == null && data.barangay == null && data.barangayId == null
+          && log.prevValue.assignedAdminUid == uid
+          && log.newValue.assignedBarangayPsgc == previousCode
+          && log.newValue.assignedAdminUid != uid
+          && lockMatches(previousCode, log.newValue.assignedAdminUid, auditId))
+      );
+    }
+
+    function assignmentLockIsValid(code) {
+      let lock = request.resource.data;
+      let profile = getAfter(adminProfilePath(lock.uid)).data;
+      return validBarangayCode(code) && lock.psgc == code
+        && profile.assignedBarangayPsgc == code && profile.assignmentChangeId == lock.auditId
+        && profileAssignmentLogMatches(code, lock.uid, lock.auditId);
+    }
+
+    function profileAssignmentLogMatches(code, uid, auditId) {
+      let log = assignmentAudit(auditId);
+      return newAssignmentAudit(log) && log.newValue.assignedAdminUid == uid
+        && log.newValue.assignedBarangayPsgc == code;
+    }
+
+    match /admin_notifications/{notificationId} {
+      allow read: if isSuperAdmin();
+      allow update: if isSuperAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+    }
+
+    match /incidents/{incidentId} {
+      allow get, list: if canReadIncident(resource.data);
+      // Mobile submissions are classified by the trusted create trigger. A
+      // pending record is invisible to Barangay Admins until it is verified.
+      allow create: if accessLevel() == 1
+        && !exists(/databases/$(database)/documents/incident_fabrication_cases/$(incidentId))
+        && !request.resource.data.keys().hasAny(verifiedFields())
+        && !request.resource.data.keys().hasAny(['tanodAssignment', 'statusReason', 'statusChangedBy', 'statusChangedByUid', 'statusChangedAt', 'fabricationTransitionAt'])
+        && request.resource.data.status == 'pending'
+        && canSubmitCitizenReport(incidentId);
+      allow create: if accessLevel() == 4 && hasBarangayAssignment()
+        && !exists(/databases/$(database)/documents/incident_fabrication_cases/$(incidentId))
+        && request.resource.data.reportedBy == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.keys().hasOnly([
+          'incidentType', 'location', 'description', 'status', 'reportedBy', 'reportedByName',
+          'reportedByRole', 'source', 'createdAt', 'coordinates'
+        ]);
+      allow update: if canUpdateIncident(incidentId);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /incident_report_cooldowns/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create: if validReportCooldown(uid);
+      allow update: if validReportCooldown(uid)
+        && request.time >= resource.data.lastSubmittedAt + duration.value(300, 's');
+    }
+
+    match /incident_fabrication_cases/{incidentId} {
+      allow read: if isBarangayAdmin() && hasBarangayAssignment() && resource.data.barangayPsgc == assignedPsgc();
+    }
+
+    match /incident_fabrication_requests/{incidentId} {
+      allow get: if accessLevel() == 4 && resource.data.requestedBy == request.auth.uid;
+      allow create: if validFabricationRequest(incidentId);
+      allow update: if resource.data.state == 'failed' && validFabricationRequest(incidentId);
+    }
+
+    match /incident_fabrication_actions/{requestId} {
+      allow get: if signedIn() && resource.data.requestedBy == request.auth.uid;
+      allow create: if validFabricationAction(requestId);
+      allow update: if resource.data.state == 'failed' && validFabricationAction(requestId);
+    }
+
+    match /incident_reporting_restrictions/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+
+      match /violations/{incidentId} {
+        allow read: if signedIn() && request.auth.uid == uid;
+      }
+
+      match /notifications/{notificationId} {
+        allow read: if signedIn() && request.auth.uid == uid;
+      }
+    }
+
+    match /crimes/{crimeId} {
+      allow get, list: if canReadIncident(resource.data);
+      // New records and coordinate changes go through a trusted endpoint.
+      allow update: if (isSuperAdmin() || isBarangayAdmin()) && canUpdateRecord();
+      allow delete: if isSuperAdmin();
+    }
+
+    function canQueueCrimeSave(data) {
+      let crimeId = data.crimeId;
+      return isSuperAdmin() || (isBarangayAdmin() && hasBarangayAssignment()
+        && (crimeId == null || isRelatedCrimeVisible(crimeId)));
+    }
+
+    match /admin_crime_save_requests/{requestId} {
+      allow get: if signedIn() && resource.data.requestedBy == request.auth.uid;
+      allow create: if signedIn() && requestId.matches('^[A-Za-z0-9]{20}$')
+        && request.resource.data.keys().hasOnly(['crimeId', 'record', 'requestedBy', 'state', 'submittedAt'])
+        && request.resource.data.requestedBy == request.auth.uid
+        && request.resource.data.record is map
+        && (request.resource.data.crimeId == null || (request.resource.data.crimeId is string
+          && request.resource.data.crimeId.matches('^[^/]+$')))
+        && request.resource.data.state == 'pending' && request.resource.data.submittedAt == request.time
+        && canQueueCrimeSave(request.resource.data);
+    }
+
+    function canManageTanod(data) {
+      return accessLevel() == 2 && tanodMatchesAssignedBarangay(data);
+    }
+
+    function tanodMatchesAssignedBarangay(data) {
+      let psgc = get(adminPath()).data.get('assignedBarangayPsgc', null);
+      return validBarangayCode(psgc) && data.role == 'tanod' && data.assignedBarangayPsgc == psgc;
+    }
+
+    function canCreateScopedTanod(uid) {
+      let data = request.resource.data;
+      return canManageTanod(data)
+        && data.keys().hasOnly(['uid', 'name', 'email', 'role', 'status', 'isActive', 'createdAt', 'assignedBarangayPsgc'])
+        && data.uid == uid && data.name is string && data.email is string
+        && data.status == 'active' && data.isActive == true && data.createdAt == request.time;
+    }
+
+    function validDutyHour(hour) {
+      return hour is string && hour.matches('^([01][0-9]|2[0-3]):00$');
+    }
+
+    function validTanodSchedule(schedule) {
+      return schedule == null || (schedule is map
+        && schedule.keys().hasOnly(['dutyDays', 'allDay', 'startTime', 'endTime'])
+        && schedule.dutyDays is list && schedule.dutyDays.size() > 0
+        && schedule.dutyDays.toSet().size() == schedule.dutyDays.size()
+        && schedule.dutyDays.hasOnly(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'])
+        && schedule.allDay is bool
+        && (schedule.allDay
+          ? schedule.startTime == null && schedule.endTime == null
+          : validDutyHour(schedule.startTime) && validDutyHour(schedule.endTime) && schedule.startTime != schedule.endTime));
+    }
+
+    function touchesTanodArchive(data) {
+      return resource.data.get('status', '') == 'archived' || data.get('status', '') == 'archived';
+    }
+
+    function validTanodArchiveTransition(data, changed) {
+      let status = resource.data.get('status', '') == 'archived' ? 'inactive' : 'archived';
+      return changed.hasOnly(['status', 'isActive', 'updatedAt'])
+        && data.status == status && data.isActive == false && data.updatedAt == request.time;
+    }
+
+    function canUpdateScopedTanod() {
+      let data = request.resource.data;
+      let changed = data.diff(resource.data).affectedKeys();
+      return (touchesTanodArchive(data) ? validTanodArchiveTransition(data, changed)
+          : data.updatedAt == request.time
+            && ((changed.hasOnly(['schedule', 'updatedAt']) && validTanodSchedule(data.get('schedule', null)))
+              || (changed.hasOnly(['status', 'isActive', 'updatedAt'])
+                && data.isActive is bool && data.status == (data.isActive ? 'active' : 'inactive'))))
+        && canManageTanod(resource.data);
+    }
+
+    function canSuperAdminUpdateProfile(uid) {
+      let data = request.resource.data;
+      let changed = data.diff(resource.data).affectedKeys();
+      return isSuperAdmin()
+        && data.role == resource.data.role
+        && (resource.data.role != 'tanod' || !touchesTanodArchive(data) || validTanodArchiveTransition(data, changed))
+        && (!changed.hasAny(['schedule']) || (resource.data.role == 'tanod' && validTanodSchedule(data.get('schedule', null))))
+        && (!changed.hasAny(assignmentFields()) || profileAssignmentIsValid(uid, resource.data.get('assignedBarangayPsgc', null)));
+    }
+
+    match /admins/{uid} {
+      allow get: if request.auth != null
+        && (request.auth.uid == uid || isSuperAdmin() || canManageTanod(resource.data));
+      allow list: if isSuperAdmin() || canManageTanod(resource.data);
+
+      allow create: if isSuperAdmin()
+        && request.resource.data.role in ['brgy', 'brgy_admin', 'tanod']
+        && (!request.resource.data.keys().hasAny(assignmentFields())
+          || (request.resource.data.uid == uid && profileAssignmentIsValid(uid, '')));
+
+      allow update: if canSuperAdminUpdateProfile(uid);
+
+      allow create: if canCreateScopedTanod(uid);
+
+      allow update: if canUpdateScopedTanod();
+      allow update: if isSuperAdmin() && resource.data.role == 'tanod'
+        && resource.data.get('status', '') != 'archived'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['assignedBarangayPsgc', 'updatedAt'])
+        && validBarangayCode(request.resource.data.assignedBarangayPsgc)
+        && request.resource.data.updatedAt == request.time;
+
+    }
+
+    match /barangay_assignments/{psgc} {
+      allow read: if isSuperAdmin();
+      allow create: if isSuperAdmin() && assignmentLockIsValid(psgc);
+      allow update: if isSuperAdmin() && assignmentLockIsValid(psgc)
+        && (resource.data.uid == request.resource.data.uid
+          || getAfter(adminProfilePath(resource.data.uid)).data.assignedBarangayPsgc == null);
+      allow delete: if isSuperAdmin()
+        && getAfter(adminProfilePath(resource.data.uid)).data.assignedBarangayPsgc != psgc;
+    }
+
+    match /barangays/{barangayId} {
+      allow read: if signedIn();
+      allow write: if isSuperAdmin();
+    }
+
+    match /tanod_notifications/{notificationId} {
+      allow read: if accessLevel() in [1, 3];
+      allow update: if accessLevel() in [1, 3]
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy']);
+    }
+
+    match /push_tokens/{tokenId} {
+      allow read, write: if accessLevel() == 1;
+    }
+
+    match /tanod_push_tokens/{tokenId} {
+      allow read, write: if accessLevel() == 1 || (accessLevel() == 4 && tokenId == request.auth.uid);
+    }
+
+    match /mobile_push_devices/{token} {
+      allow create, update: if accessLevel() in [1, 4]
+        && request.resource.data.keys().hasOnly(['uid', 'role', 'token', 'platform', 'updatedAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.role == (accessLevel() == 4 ? 'tanod' : 'user')
+        && request.resource.data.token == token && token.size() <= 150
+        && token.matches('^(Expo|Exponent)PushToken\\[[A-Za-z0-9_-]+\\]$')
+        && request.resource.data.platform in ['android', 'ios']
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+    }
+
+    match /user_locations/{code} {
+      function validCode() {
+        return code.matches('^[A-HJ-NP-Z2-9]{10}$');
+      }
+
+      function isShareOwner(data) {
+        return signedIn() && data.get('ownerUid', '') == request.auth.uid;
+      }
+
+      function isOpenShare(data) {
+        return data.get('ownerUid', '') is string && data.get('ownerUid', '') != ''
+          && data.get('sharingVersion', 0) == 2
+          && data.get('active', false) == true && data.get('updatedAt', null) is timestamp
+          && request.time < data.updatedAt + duration.value(15, 'm');
+      }
+
+      function isLiveShare(data) {
+        return isOpenShare(data) && request.time < data.updatedAt + duration.value(120, 's');
+      }
+
+      function validCoordinates(point) {
+        return point.lat is number && point.lat >= -90 && point.lat <= 90
+          && point.lng is number && point.lng >= -180 && point.lng <= 180;
+      }
+
+      function validLocation(data) {
+        return ((validCoordinates(data) && data.fixAt is timestamp
+              && data.fixAt <= request.time + duration.value(60, 's')
+              && (data.accuracyM == null || (data.accuracyM is number && data.accuracyM >= 0)))
+            || (data.lat == null && data.lng == null && data.fixAt == null && data.accuracyM == null))
+          && (data.batteryPercent == null || (data.batteryPercent is int && data.batteryPercent >= 0 && data.batteryPercent <= 100))
+          && data.connection in [null, 'online', 'offline', 'wifi', 'cellular', 'ethernet']
+          && data.updatedAt == request.time;
+      }
+
+      function approvedViewer(share) {
+        let access = get(/databases/$(database)/documents/user_locations/$(code)/viewers/$(request.auth.uid)).data;
+        return access.state == 'approved' && access.requestedAt >= share.createdAt;
+      }
+
+      allow get: if validCode() && signedIn() && (isShareOwner(resource.data)
+        || (isLiveShare(resource.data) && approvedViewer(resource.data)));
+      allow create: if validCode() && accessLevel() == 1 && isShareOwner(request.resource.data)
+        && request.resource.data.keys().hasOnly([
+          'shareCode', 'ownerUid', 'userName', 'active', 'sharingVersion', 'arrivalZone',
+          'lat', 'lng', 'fixAt', 'accuracyM', 'batteryPercent', 'connection', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.sharingVersion == 2
+        && (request.resource.data.arrivalZone == null || (request.resource.data.arrivalZone is map
+          && request.resource.data.arrivalZone.keys().hasOnly(['lat', 'lng'])
+          && validCoordinates(request.resource.data.arrivalZone)))
+        && request.resource.data.shareCode == code && request.resource.data.active == true
+        && request.resource.data.userName is string
+        && request.resource.data.userName.size() > 0 && request.resource.data.userName.size() <= 100
+        && request.resource.data.createdAt == request.time && validLocation(request.resource.data);
+      allow update: if validCode() && isShareOwner(resource.data) && isOpenShare(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'lat', 'lng', 'fixAt', 'accuracyM', 'batteryPercent', 'connection', 'updatedAt'
+        ])
+        && validLocation(request.resource.data);
+      allow delete: if isShareOwner(resource.data);
+
+      match /viewers/{viewerId} {
+        function shareData() {
+          return get(/databases/$(database)/documents/user_locations/$(code)).data;
+        }
+
+        function isRequester() {
+          return signedIn() && request.auth.uid == viewerId;
+        }
+
+        allow get: if (isRequester() && (resource == null || isOpenShare(shareData()))) || isShareOwner(shareData());
+        allow list: if isShareOwner(shareData());
+        allow create: if validCode() && isRequester() && accessLevel() == 1
+          && isOpenShare(shareData()) && !isShareOwner(shareData())
+          && request.resource.data.keys().hasOnly(['viewerName', 'state', 'requestedAt'])
+          && request.resource.data.viewerName is string && request.resource.data.viewerName.size() > 0
+          && request.resource.data.viewerName.size() <= 100
+          && request.resource.data.state == 'pending' && request.resource.data.requestedAt == request.time;
+        allow update: if isShareOwner(shareData()) && isOpenShare(shareData())
+          && resource.data.requestedAt >= shareData().createdAt && resource.data.state == 'pending'
+          && request.resource.data.state == 'approved'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state']);
+        allow delete: if isRequester() || isShareOwner(shareData());
+      }
+    }
+
+    match /incident_photos/{photoId} {
+      allow list: if isSuperAdmin() || (isBarangayAdmin() && isRelatedIncidentVisible(resource.data.incidentId));
+      allow get: if isSuperAdmin() || (accessLevel() in [1, 2, 4] && isRelatedIncidentVisible(resource.data.incidentId));
+      allow create: if accessLevel() in [1, 4] && incidentOwnerAfter(request.resource.data.incidentId);
+    }
+
+    function isLocalAssignmentAudit(log, action) {
+      return log.get('action', '') == action
+        && log.newValue.assignedBarangayPsgc == assignedPsgc();
+    }
+
+    function isRelatedTanodAccountAudit(log) {
+      let uid = log.get('relatedId', '');
+      let profile = adminProfilePath(uid);
+      let action = log.get('action', '');
+      return (isLocalAssignmentAudit(log, 'ASSIGN_TANOD_BARANGAY')
+        || (action in ['CREATE_TANOD_ACCOUNT', 'ACTIVATE_TANOD_ACCOUNT', 'DEACTIVATE_TANOD_ACCOUNT', 'RESET_TANOD_PASSWORD',
+            'ARCHIVE_TANOD_ACCOUNT', 'RESTORE_TANOD_ACCOUNT']
+          && log.barangay in [null, officialBarangayName(assignedPsgc())]))
+        && uid is string && uid.size() > 0 && exists(profile)
+        && tanodMatchesAssignedBarangay(get(profile).data);
+    }
+
+    match /activity_logs/{logId} {
+      allow get, list: if isSuperAdmin()
+        || (isBarangayAdmin() && hasBarangayAssignment() && (
+          (resource.data.userId == request.auth.uid && resource.data.relatedId == null)
+          || isRelatedIncidentVisible(resource.data.get('relatedId', ''))
+          || isRelatedCrimeVisible(resource.data.get('relatedId', ''))
+          || isLocalAssignmentAudit(resource.data, 'ASSIGN_BARANGAY_BOUNDARY')
+          || isRelatedTanodAccountAudit(resource.data)
+        ));
+      allow get: if isBarangayAdmin() && hasBarangayAssignment()
+        && resource.data.get('userId', '') == request.auth.uid && !('relatedId' in resource.data);
+      allow create: if accessLevel() > 0
+        && request.resource.data.get('action', '') != 'ASSIGN_BARANGAY_BOUNDARY'
+        && !(request.resource.data.get('action', '') is string
+          && request.resource.data.get('action', '').matches('^FABRICATED_REPORT_.*$'))
+        && (!isBarangayAdmin() || (hasBarangayAssignment() && request.resource.data.userId == request.auth.uid));
+      allow create: if isSuperAdmin() && newAssignmentAudit(request.resource.data)
+        && validBarangayCode(request.resource.data.newValue.assignedBarangayPsgc)
+        && lockMatches(request.resource.data.newValue.assignedBarangayPsgc,
+          request.resource.data.newValue.assignedAdminUid, logId);
+    }
+
+    match /app_settings/{settingId} {
+      allow read: if signedIn();
+      allow write: if isSuperAdmin();
+    }
+
+    match /users/{userId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly([
+          'fullName', 'firstName', 'middleName', 'lastName',
+          'email', 'mobileNumber', 'createdAt', 'emailVerified'
+        ])
+        && request.resource.data.fullName is string
+        && request.resource.data.firstName is string
+        && request.resource.data.middleName is string
+        && request.resource.data.lastName is string
+        && request.resource.data.email is string
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.mobileNumber is string
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.emailVerified == false;
+    }
+  }
+}
